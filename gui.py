@@ -23,6 +23,9 @@ Keys:  1-8 toggle a card   Enter play (at the blind select: play the blind)   D 
 Model: P model view on/off (hides the panel, the odds and the pick outline; on: face-down
        cards and jokers show their face under a blue tint, off: only their back)
        M take the model's pick   A auto-play on/off   G greedy / sampled pick
+       , / .  (or Left / Right with no joker selected, or the < > buttons) a step back /
+       forward in the run: every step of the run is kept. A step forward at the end
+       takes the model's pick. A new step from an earlier place drops the steps after it.
        O card odds on/off.  The panel on the right always shows the model's
        odds for the current state, at every stage.
        --params FILE (default: the newest runs/params_*.pkl)   --scale 0.2 (the training curriculum scale)
@@ -41,10 +44,10 @@ Tests: T opens the scenario tests (scenarios.py): the panel on the right shows t
        T again goes back to the run. A test runs when it is first shown; a background
        thread runs the rest (the count at the top of the panel).
 
-The hand shows the env's lane order, which is the play order (and the order
-Death reads). Sort Rank / Sort Suit reorder the hand once, with MOVE_CARD inserts
-(at most hand size - 1 steps);
-new cards land in the lanes the played cards left.
+The hand always shows in the game's sort: by rank (high card left) or by suit
+(Sort Rank / Sort Suit choose). This is the view only: the env's lane order (the
+play order, and the order Death reads) does not change. With the model view on,
+the model's next action shows above the hand.
 """
 
 import argparse
@@ -568,6 +571,7 @@ class App:
         self.ai_odds = True            # select odds above the cards
         self.show_model = True         # the whole model view: panel, odds, pick outline
         self.ai_n = 0                  # bumps the sampling key after every step
+        self.sort_by = "rank"          # the last Sort button: the order the hand shows in
         self.ai_last = 0               # ms of the last auto step
         pygame.init()
         pygame.display.set_caption("BalatroNET")
@@ -597,6 +601,8 @@ class App:
         self.test_i = self.test_k = 0  # the test shown, and the state after test_k of its steps
         self.test_dirty = False        # the board was changed by hand in test mode
         self.saved = None              # (state, seed, show_model) of the run test mode left
+        self.hist = []                 # the run, one snapshot per step: (state, ai_n, last_play, cashout, log)
+        self.hist_i = 0                # the snapshot on the board
         self.test_menu = Dropdown((GW + 18, H - 54, 210, 36), "Find test   ", self.test_menu_rows,
                                   self.pick_test, width=TEST_W - 34, on_open=lambda: self.pick_test(None),
                                   head=self.test_menu_head)
@@ -627,6 +633,32 @@ class App:
         self.say(f"New run, seed {seed}, {BACK_NAMES[self.back]}, {STAKE_NAMES[self.stake - 1]}, target scale "
                  f"{self.scale:g}. Choose a "
                  f"blind: the {BLIND_NAMES[0]} needs {self.targets[0]:,} chips.")
+        self.hist = []
+        self.record()
+
+    def record(self):
+        """Keep the board as the next snapshot of the run. The snapshots after the one on the
+        board (a step back, then a new step) go."""
+        if self.test_mode:
+            return
+        del self.hist[self.hist_i + 1:]
+        self.hist.append((self.state, self.ai_n, self.last_play, self.cashout, list(self.log)))
+        self.hist_i = len(self.hist) - 1
+
+    def history_step(self, d):
+        """Show the snapshot d steps from the one on the board (-1: a step back). A step
+        forward at the end of the history takes the model's pick (a new step)."""
+        i = self.hist_i + d
+        if d == 1 and i == len(self.hist) and self.show_model and not self.test_mode:
+            return self.model_step()
+        if self.test_mode or not 0 <= i < len(self.hist):
+            return
+        self.hist_i = i
+        self.state, self.ai_n, self.last_play, self.cashout, log = self.hist[i]
+        self.log = list(log)
+        self.selected, self.joker_sel, self.cons_sel = set(), None, None
+        self.ai_auto = False
+        self.refresh()
 
     def refresh(self):
         self.h = host(self.state)
@@ -807,6 +839,7 @@ class App:
             self.say("Out of hands. Game over.")
         if int(h.game_stage) == STAGE_WON and int(pre.game_stage) != STAGE_WON:
             self.say("You won the run!")
+        self.record()
 
     def move_joker(self, i, k):
         """Insert the joker in slot i at slot k: one MOVE_JOKER step."""
@@ -843,31 +876,18 @@ class App:
             return CardView(h.pack_rank[i], h.pack_suit[i], h.pack_enh[i], h.pack_ed[i], h.pack_seal[i]).name()
         return CONS_NAMES[it]
 
-    def sort_hand(self, by):
-        """Sort the lanes with MOVE_CARD inserts: place p gets its card, p = 0, 1, ...
-        At most hand_size - 1 steps. Holes go to the right."""
+    def sort_key(self, by):
+        """The game's hand sort, as a key of a card instance: by rank (high first, left to
+        right), or by suit then rank. A Stone card goes last."""
         h = self.h
-        if int(h.game_stage) not in (STAGE_BLIND, STAGE_PACK):
-            return
-        valid = [l for l in range(len(h.hand_valid)) if bool(h.hand_valid[l])]
-        n = max(int(h.hand_size), valid[-1] + 1 if valid else 0)          # env.card_lanes
-        cards = [int(h.hand[l]) if bool(h.hand_valid[l]) else None for l in range(n)]
         rk = lambda i: -1 if int(h.card_enh[i]) == 6 else int(h.card_rank[i])      # Stone: last
         st = lambda i: int(h.card_suit[i])
-        key = ((lambda c: (-rk(c), st(c), c)) if by == "rank" else (lambda c: (-st(c), -rk(c), c)))
-        k = lambda c: (1,) if c is None else (0,) + key(c)
-        want = sorted(cards, key=k)
-        moves = []
-        for p in range(n):
-            if want[p] is None:
-                break                          # only holes are left
-            src = cards.index(want[p], p)
-            if src != p:
-                cards.insert(p, cards.pop(src))
-                moves.append((src, p))
-        for src, p in moves:
-            self.step(V_MOVE_CARD, src, p, quiet=True)
-        self.say(f"Sorted by {by} ({len(moves)} MOVE_CARD steps).")
+        return (lambda c: (-rk(c), st(c), c)) if by == "rank" else (lambda c: (-st(c), -rk(c), c))
+
+    def sort_hand(self, by):
+        """Choose the order the hand shows in. The lanes do not change."""
+        self.sort_by = by
+        self.say(f"Hand shown by {by}.")
 
     def drag_moved(self, kind):
         """The slot / lane held in a real drag of this kind, else None."""
@@ -1163,10 +1183,14 @@ class App:
 
     # --- layout ---------------------------------------------------------------
     def hand_order(self):
-        """Every lane with a card, in lane order (= play order). A card past hand_size (Certificate,
-        DNA) shows too."""
+        """Every lane with a card, in the game's sort (sort_by), left to right. A card past
+        hand_size (Certificate, DNA) shows too. A face-down card goes last when the model view
+        is off (its place must not tell its rank)."""
         h = self.h
-        return [i for i in range(MAX_HAND_SIZE) if bool(h.hand_valid[i])]
+        key = self.sort_key(self.sort_by)
+        hidden = lambda l: bool(h.hand_down[l]) and not self.show_model
+        lanes = [i for i in range(MAX_HAND_SIZE) if bool(h.hand_valid[i])]
+        return sorted(lanes, key=lambda l: (1, l) if hidden(l) else (0,) + key(int(h.hand[l])))
 
     def card_rects(self, order=None):
         order = self.hand_order() if order is None else order
@@ -1228,7 +1252,9 @@ class App:
         if stage == STAGE_END:
             b["end_next"] = Button((560, 660, 360, 54), "Next: the end of the round", BTN_PLAY)
         if stage == STAGE_CASHOUT:
-            b["cash_out"] = Button((660, 470, 240, 64), f"Cash Out ${int(h.last_cashout)}", BTN_GREEN)
+            y = self.cashout_top()
+            b["cash_out"] = Button((660, y + 230, 240, 64) if y == 240 else (660, y + 180, 240, 58),
+                                   f"Cash Out ${int(h.last_cashout)}", BTN_GREEN)
         if stage == STAGE_SHOP:
             b["next"] = Button((340, 250, 190, 70), "Next Round", BTN_DISC)
             b["reroll"] = Button((340, 334, 190, 70), f"Reroll ${self.reroll}", BTN_GREEN,
@@ -1289,8 +1315,11 @@ class App:
         # model panel
         x = GW + 14
         live = stage in (STAGE_BLIND, STAGE_SHOP, STAGE_PACK, STAGE_SELECT, STAGE_END, STAGE_CASHOUT)
-        b["ai_step"] = Button((x, 616, 140, 40), "Step (M)", BTN_PLAY, live)
-        b["ai_auto"] = Button((x + 152, 616, 140, 40), "Stop (A)" if self.ai_auto else "Auto (A)",
+        b["h_back"] = Button((x, 616, 40, 40), "<", PANEL_HI, not self.test_mode and self.hist_i > 0)
+        b["ai_step"] = Button((x + 46, 616, 104, 40), "Step (M)", BTN_PLAY, live)
+        b["h_fwd"] = Button((x + 156, 616, 40, 40), ">", PANEL_HI,
+                            not self.test_mode and (self.hist_i < len(self.hist) - 1 or live))
+        b["ai_auto"] = Button((x + 202, 616, 90, 40), "Stop (A)" if self.ai_auto else "Auto (A)",
                               BTN_DISC if self.ai_auto else BTN_GREEN, live)
         b["ai_mode"] = Button((x, 664, 140, 36), "Greedy (G)" if self.ai_greedy else "Sample (G)",
                               PANEL_HI)
@@ -1416,6 +1445,10 @@ class App:
             self.test_step(+1)
         elif name == "t_fail":
             self.next_fail()
+        elif name == "h_back":
+            self.history_step(-1)
+        elif name == "h_fwd":
+            self.history_step(+1)
         elif name == "ai_step":
             self.model_step()
         elif name == "ai_auto":
@@ -1504,6 +1537,9 @@ class App:
         if k == pygame.K_o:
             self.ai_odds = not self.ai_odds
             return
+        if k in (pygame.K_COMMA, pygame.K_PERIOD) or (k in (pygame.K_LEFT, pygame.K_RIGHT)
+                                                      and self.joker_sel is None):
+            return self.history_step(+1 if k in (pygame.K_PERIOD, pygame.K_RIGHT) else -1)
         if k in (pygame.K_LEFT, pygame.K_RIGHT) and self.joker_sel is not None:
             n = len(self.joker_rects())
             k2 = self.joker_sel + (1 if k == pygame.K_RIGHT else -1)
@@ -1845,18 +1881,30 @@ class App:
         if self.cashout:
             text(s, f.body, self.cashout, MONEY_C, (782, 590), "midtop")
 
+    def cashout_top(self):
+        """The top of the Cash Out box: lower when the last hand played shows above it."""
+        return 240 if self.last_play is None else 396
+
     def draw_cashout(self):
-        """The cash-out screen: the round's $ (paid at Cash Out); USE / SELL still work here, and
-        they come before the shop is rolled."""
+        """The cash-out screen: the last hand played (the one that beat the blind), then the
+        round's $ (paid at Cash Out); USE / SELL still work here, and they come before the shop
+        is rolled."""
         s, f, h = self.screen, self.fonts, self.h
-        box(s, (480, 240, 600, 310), PANEL, 14, MONEY_C, 3)
-        text(s, f.big, "Cash Out", MONEY_C, (780, 256), "midtop")
-        text(s, f.huge, f"${int(h.last_cashout)}", MONEY_C, (780, 300), "midtop")
+        y = self.cashout_top()
+        if y == 240:                                   # no hand to show: the roomy box
+            box(s, (480, y, 600, 310), PANEL, 14, MONEY_C, 3)
+            title, amount, lines, note = y + 16, y + 60, y + 140, y + 200
+        else:
+            self.draw_last_play()
+            box(s, (480, y, 600, 250), PANEL, 14, MONEY_C, 3)
+            title, amount, lines, note = y + 8, y + 40, y + 108, y + 152
+        text(s, f.big, "Cash Out", MONEY_C, (780, title), "midtop")
+        text(s, f.huge, f"${int(h.last_cashout)}", MONEY_C, (780, amount), "midtop")
         if self.cashout:
-            for k, line in enumerate(wrap(f.small, self.cashout, 560)[:3]):
-                text(s, f.small, line, TEXT, (780, 380 + 18 * k), "midtop")
+            for k, line in enumerate(wrap(f.small, self.cashout, 560)[:2 if y != 240 else 3]):
+                text(s, f.small, line, TEXT, (780, lines + 18 * k), "midtop")
         text(s, f.small, "You can still use or sell cards here: the shop is rolled at Cash Out.", DIM,
-             (780, 440), "midtop")
+             (780, note), "midtop")
 
     def draw_select(self):
         """The blind select: the Small, Big and Boss Blind of the ante, their targets, rewards
@@ -1972,23 +2020,46 @@ class App:
             text(s, f.bold, f"{int(mult[k])}", MULT_C, (x0 + 380, y))
             text(s, f.small, f"played {played}", DIM, (x0 + 500, y + 2), "topright")
 
+    def draw_last_play(self):
+        """The last hand played: its cards in play order (the scoring ones marked) and its score."""
+        s, f = self.screen, self.fonts
+        if self.last_play is None:
+            return
+        res, cards = self.last_play
+        mask = [bool(m) for m, ok in zip(res.mask, res.valid) if ok]
+        n = len(cards)
+        x0 = 780 - (n * 84) // 2
+        for k, card in enumerate(cards):
+            r = pygame.Rect(x0 + k * 84, 240, 76, 106)
+            self.draw_card(r, card, scored=mask[k])
+        text(s, f.bold, f"{hand_label(res.handtype)}:  {float(res.chips):g} x "
+                        f"{float(res.mult):g}  =  {int(res.score):,}",
+             TEXT, (780, 360), "midtop")
+
+    def draw_model_action(self):
+        """The model's next action, above the hand (PLAY: the hand and its score)."""
+        if not self.show_model:
+            return
+        a, sel, src, dst = self.ai_choice()
+        if a == A_PLAY and self.ai_hand is not None:
+            res = self.ai_hand
+            label = (f"PLAY {hand_label(res.handtype)}:  {float(res.chips):g} x {float(res.mult):g}"
+                     f"  =  {int(res.score):,}")
+        elif a == A_DISCARD:
+            n = len(self.ai_played_lanes(sel))
+            label = f"DISCARD {n} card{'s' if n != 1 else ''}"
+        else:
+            label = self.choice_label(a, src, dst)
+        text(self.screen, self.fonts.bold, "model:  " + label, AI_C, (780, 398), "midtop")
+
     def draw_play_area(self):
         s, f, h = self.screen, self.fonts, self.h
-        if self.last_play is not None:
-            res, cards = self.last_play
-            mask = [bool(m) for m, ok in zip(res.mask, res.valid) if ok]
-            n = len(cards)
-            x0 = 780 - (n * 84) // 2
-            for k, card in enumerate(cards):
-                r = pygame.Rect(x0 + k * 84, 240, 76, 106)
-                self.draw_card(r, card, scored=mask[k])
-            text(s, f.bold, f"{hand_label(res.handtype)}:  {float(res.chips):g} x "
-                            f"{float(res.mult):g}  =  {int(res.score):,}",
-                 TEXT, (780, 360), "midtop")
+        self.draw_last_play()
         deck_left = int(h.deck_size) - int(h.deck_ptr)
         text(s, f.small, f"Deck {deck_left}/{int(h.deck_size)}", DIM, (1240, 640), "topright")
 
     def draw_hand(self):
+        self.draw_model_action()
         a, sel, _, _ = self.ai_choice()
         uses = bool(uses_picker(jnp.int32(a)))
         picked = set(self.ai_played_lanes(sel)) if uses else set()
